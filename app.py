@@ -3,11 +3,11 @@ import gradio as gr
 import requests
 import inspect
 import pandas as pd
-import spaces
+# import spaces
 
 
-def _noop():
-    return None
+# def _noop():
+#     return None
 
 # (Keep Constants as is)
 # --- Constants ---
