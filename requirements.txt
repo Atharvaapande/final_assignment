@@ -1,2 +1,15 @@
-gradio
+gradio[oauth]
 requests
+pandas
+python-dotenv
+groq
+litellm
+smolagents
+llama-index-core
+llama-index-llms-groq
+tavily-python
+ddgs
+pymupdf
+python-docx
+openpyxl
+python-chess

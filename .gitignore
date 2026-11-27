@@ -21,6 +21,11 @@ dist/
 # Logs
 *.log
 
+# Local binaries & downloaded task files
+stockfish/
+downloads/
+*.exe
+
 # Editor / OS files
 .vscode/
 .idea/

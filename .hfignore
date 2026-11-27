@@ -50,3 +50,6 @@ Thumbs.db
 # Evaluation test artifacts
 *.jsonl
 scratch/
+stockfish/
+downloads/
+*.exe

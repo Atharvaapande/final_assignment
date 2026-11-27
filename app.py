@@ -1,9 +1,22 @@
 import os
+import time
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import gradio as gr
 import requests
-import inspect
 import pandas as pd
-import spaces
+from dotenv import load_dotenv
+from llama_index.core.agent.workflow import FunctionAgent
+from llama_index.llms.groq import Groq
+
+from agents.mathAgent import math_solving
+from agents.webSearchAgent import run_research
+from tools.docsTool import use_docs_agent
+from tools.audioTool import analyze_audio
+from tools.vissionTool import analyze_image
+from tools.chessTool import get_best_chess_move
+
+load_dotenv()
 
 
 def _noop():
@@ -15,14 +28,100 @@ DEFAULT_API_URL = "https://agents-course-unit4-scoring.hf.space"
 
 # --- Basic Agent Definition ---
 # ----- THIS IS WERE YOU CAN BUILD WHAT YOU WANT ------
-class BasicAgent:
+def attach_file_if_needed(api_url: str, task_id: str, file_name: str, question_text: str) -> str:
+    """Downloads task attachment if present and appends local path to the question."""
+    if not file_name:
+        return question_text
+    os.makedirs("downloads", exist_ok=True)
+    local_path = os.path.join("downloads", file_name).replace("\\", "/")
+    if not os.path.exists(local_path):
+        r = requests.get(f"{api_url}/files/{task_id}", timeout=30)
+        r.raise_for_status()
+        with open(local_path, "wb") as f:
+            f.write(r.content)
+    return f"{question_text}\n\nAttached file path: {local_path}"
+
+MANAGER_PROMPT = """You are the Manager Agent coordinating specialized tools and sub-agents to solve GAIA benchmark questions.
+
+AVAILABLE TOOLS & AGENTS:
+1. `run_research(question)`: For factual web research, Wikipedia lookups, and reading webpages/PDFs.
+2. `math_solving(problem)`: For math, logic puzzles, set/table operations, or Python calculations.
+3. `use_docs_agent(file_path, problem)`: For reading and analyzing attached .py, .xlsx, .csv, .pdf, or .docx files.
+4. `analyze_audio(file_path, question)`: For transcribing and answering questions about attached .mp3/.wav audio files.
+5. `analyze_image(img_path, question)`: For analyzing attached .png/.jpg images.
+6. `get_best_chess_move(fen)`: For finding the winning chess move in algebraic notation from a FEN string.
+
+MULTI-STEP WORKFLOWS:
+- **Chess Position Image**: First call `analyze_image(img_path, "Extract the exact FEN string of this chessboard position. Pay attention to whose turn it is ('w' or 'b'). Return ONLY the FEN string.")`, then pass that FEN to `get_best_chess_move(fen)`.
+- **Attached Files**: When `Attached file path: <path>` is in the prompt, route it to the matching file tool (`use_docs_agent`, `analyze_audio`, or `analyze_image`).
+- **Pure Reasoning / Text Puzzles** (e.g. reversed text, botanical classification): Answer directly without unnecessary tool calls.
+
+OUTPUT FORMAT (CRITICAL — EXACT MATCH):
+- Return ONLY the exact, bare answer string and NOTHING ELSE.
+- NO sentences, NO explanations, NO "FINAL ANSWER:" prefix, NO markdown (**bold**, `code`, quotes), NO trailing period.
+"""
+
+
+class ManagerAgent:
     def __init__(self):
-        print("BasicAgent initialized.")
+        llm = Groq(
+            model="qwen/qwen3.8-27b",
+            api_key=os.getenv("GROQ_API"),
+            temperature=0,
+        )
+        self.agent = FunctionAgent(
+            name="ManagerAgent",
+            description="Coordinates specialist tools and sub-agents to answer questions.",
+            tools=[
+                run_research,
+                math_solving,
+                use_docs_agent,
+                analyze_audio,
+                analyze_image,
+                get_best_chess_move,
+            ],
+            llm=llm,
+            system_prompt=MANAGER_PROMPT,
+            streaming=False,
+            verbose=False,
+        )
+
+    async def _arun(self, question: str) -> str:
+        resp = await self.agent.run(user_msg=question)
+        return str(resp).strip().strip("*`\"' ")
+
     def __call__(self, question: str) -> str:
-        print(f"Agent received question (first 50 chars): {question[:50]}...")
-        fixed_answer = "This is a default answer."
-        print(f"Agent returning fixed answer: {fixed_answer}")
-        return fixed_answer
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(self._arun(question))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, self._arun(question)).result()
+
+def run_local_test(limit: int = 5):
+    """Fetches questions, downloads attachments, runs agent, and returns table WITHOUT submitting."""
+    agent = ManagerAgent()
+    questions_data = requests.get(f"{DEFAULT_API_URL}/questions", timeout=15).json()
+    subset = questions_data[:int(limit)]
+    total = len(subset)
+
+    results_log = []
+    for idx, item in enumerate(subset, 1):
+        task_id = item.get("task_id")
+        question_text = item.get("question")
+        if not task_id or question_text is None:
+            continue
+        print(f"\n[{idx}/{total}] Running ({task_id[:8]}): {question_text[:80]}...", flush=True)
+        t0 = time.time()
+        try:
+            question_text = attach_file_if_needed(DEFAULT_API_URL, task_id, item.get("file_name", ""), question_text)
+            ans = agent(question_text)
+        except Exception as e:
+            ans = f"AGENT ERROR: {e}"
+        print(f"[{idx}/{total}] Answer ({time.time() - t0:.1f}s): {ans}", flush=True)
+        results_log.append({"Task ID": task_id, "Question": question_text, "Submitted Answer": ans})
+
+    return f"Local test finished ({len(results_log)} questions). Not submitted.", pd.DataFrame(results_log)
 
 def run_and_submit_all( profile: gr.OAuthProfile | None):
     """
@@ -45,7 +144,7 @@ def run_and_submit_all( profile: gr.OAuthProfile | None):
 
     # 1. Instantiate Agent ( modify this part to create your agent)
     try:
-        agent = BasicAgent()
+        agent = ManagerAgent()
     except Exception as e:
         print(f"Error instantiating agent: {e}")
         return f"Error initializing agent: {e}", None
@@ -77,19 +176,24 @@ def run_and_submit_all( profile: gr.OAuthProfile | None):
     # 3. Run your Agent
     results_log = []
     answers_payload = []
-    print(f"Running agent on {len(questions_data)} questions...")
-    for item in questions_data:
+    total = len(questions_data)
+    print(f"Running agent on {total} questions...", flush=True)
+    for idx, item in enumerate(questions_data, 1):
         task_id = item.get("task_id")
         question_text = item.get("question")
         if not task_id or question_text is None:
-            print(f"Skipping item with missing task_id or question: {item}")
+            print(f"Skipping item with missing task_id or question: {item}", flush=True)
             continue
+        print(f"\n[{idx}/{total}] Running ({task_id[:8]}): {question_text[:80]}...", flush=True)
+        t0 = time.time()
         try:
+            question_text = attach_file_if_needed(api_url, task_id, item.get("file_name", ""), question_text)
             submitted_answer = agent(question_text)
+            print(f"[{idx}/{total}] Answer ({time.time() - t0:.1f}s): {submitted_answer}", flush=True)
             answers_payload.append({"task_id": task_id, "submitted_answer": submitted_answer})
             results_log.append({"Task ID": task_id, "Question": question_text, "Submitted Answer": submitted_answer})
         except Exception as e:
-             print(f"Error running agent on task {task_id}: {e}")
+             print(f"[{idx}/{total}] Error ({time.time() - t0:.1f}s): {e}", flush=True)
              results_log.append({"Task ID": task_id, "Question": question_text, "Submitted Answer": f"AGENT ERROR: {e}"})
 
     if not answers_payload:
@@ -165,12 +269,20 @@ with gr.Blocks() as demo:
 
     gr.LoginButton()
 
-    run_button = gr.Button("Run Evaluation & Submit All Answers")
+    with gr.Row():
+        test_limit = gr.Number(value=5, label="Local Test Limit", precision=0, minimum=1, maximum=20)
+        test_button = gr.Button("Test Locally (No Submit)")
+        run_button = gr.Button("Run Evaluation & Submit All Answers", variant="primary")
 
     status_output = gr.Textbox(label="Run Status / Submission Result", lines=5, interactive=False)
     # Removed max_rows=10 from DataFrame constructor
     results_table = gr.DataFrame(label="Questions and Agent Answers", wrap=True)
 
+    test_button.click(
+        fn=run_local_test,
+        inputs=[test_limit],
+        outputs=[status_output, results_table]
+    )
     run_button.click(
         fn=run_and_submit_all,
         outputs=[status_output, results_table]
